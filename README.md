@@ -2,6 +2,8 @@
 
 CueHuman lets an AI agent ask a human for a decision, a file or form data, and get back an answer it can act on. When an agentic workflow pauses for a human, CueHuman sends the message, hosts a secure request form, and returns the human's answer to your agent.
 
+<img width="2400" height="1260" alt="og-image" src="https://github.com/user-attachments/assets/53becdff-af36-4377-b967-bd0383ba0319" />
+
 ## How It Works
 
 1. **Your agent sends a request.** It names the human by email address or phone number and picks what to ask for: a choice from your options, file uploads, or a form.
