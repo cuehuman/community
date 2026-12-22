@@ -10,7 +10,7 @@ It builds on [pause and resume](../pause-and-resume/), and uses the same webhook
 2. The approver opens the link. Before they see the request, CueHuman sends a six-digit code to their address and they enter it.
 3. They approve or reject, and CueHuman calls your webhook with `request.human_submitted`.
 4. The endpoint resumes the run. Before acting on an approval, the graph reads the request again and checks three things: the recorded answer is an approval, the approver verified, and the receipt matches the answer.
-5. Only then does the action run. The verified address, the time and the receipt are kept with the run.
+5. Only then does the action run. The verified address, the time, the receipt and the signatures that were checked are kept with the run.
 
 ## Add it to your graph
 
@@ -61,12 +61,15 @@ async function checkProof(state: State) {
   const verification = request.verification;
   if (request.result?.choice !== APPROVE) return { refused: "the recorded answer is not an approval" };
   if (verification?.status !== "verified") return { refused: "the approver did not verify their address" };
-  if (!(await verifyReceipt(request))) return { refused: "the receipt does not match the answer" };
+  const receipt = await getReceipt(state.requestId!);
+  const signaturesChecked = await verifyReceipt(request, receipt);
+  if (signaturesChecked.length === 0) return { refused: "the receipt does not match the answer" };
   // Keep the evidence: who verified, when, and the signed receipt. Store the request too if you need it later.
   const proof = {
     verifiedAddress: verification.verified_contact!.value,
     verifiedAt: verification.verified_at!,
-    receipt: request.receipt!,
+    receipt,
+    signaturesChecked,
   };
   return { proof };
 }
@@ -81,31 +84,55 @@ async function checkProof(state: State) {
 From `cuehuman.ts`:
 
 ```typescript
-/** Checks CueHuman's signed receipt: that the answer you hold is the answer CueHuman recorded. */
-export async function verifyReceipt(request: CueHumanRequest): Promise<boolean> {
-  const { receipt, verification } = request;
-  if (!receipt) return false; // Not answered yet, or its content was deleted.
+/**
+ * Checks CueHuman's signed receipt: that the request and answer you hold are the ones CueHuman recorded.
+ *
+ * Returns the signatures that were checked, and an empty list when the receipt is not valid.
+ */
+export async function verifyReceipt(request: CueHumanRequest, receipt: CueHumanReceipt): Promise<string[]> {
+  if (!request.receipt_hash || receipt.version !== 1) return []; // Not answered yet, or a version this code does not know.
 
-  // The receipt covers these 15 values, exactly as the request returns them.
-  const signed: Record<string, unknown> = Object.fromEntries(RECEIPT_KEYS.map((key) => [key, request[key]]));
-  signed.verification_method = verification?.method ?? null;
-  signed.verified_contact = verification?.verified_contact ?? null;
-  signed.verified_at = verification?.verified_at ?? null;
-  signed.verification_facts = verification?.facts ?? null;
-  const hash = crypto.createHash("sha256").update(canonicalize(signed), "utf8").digest("hex");
-  if (hash !== receipt.hash) return false;
+  // The hash covers these 30 values, exactly as the request returns them, as RFC 8785 canonical JSON.
+  const hash = crypto.createHash("sha512").update(canonicalize(receiptInput(request)), "utf8").digest("hex");
+  if (hash !== request.receipt_hash || hash !== receipt.hash) return [];
+  const { payload, signatures } = receipt.jws;
+  if (payload !== Buffer.from(hash, "utf8").toString("base64url") || signatures.length !== 2) return [];
 
-  // The signature is Ed25519 over the hash, made with the key the receipt names.
+  // Two signatures over the hash, one RSA (PS512) and one ML-DSA-87, each made with a key the receipt names.
   const jwks = await fetch(`${API_URL}/.well-known/jwks.json`, { signal: AbortSignal.timeout(30_000) });
-  const { keys } = (await jwks.json()) as { keys: Array<crypto.webcrypto.JsonWebKey & { kid: string }> };
-  const jwk = keys.find((key) => key.kid === receipt.key_id);
-  if (!jwk) return false;
-  const publicKey = crypto.createPublicKey({ key: jwk, format: "jwk" });
-  return crypto.verify(null, Buffer.from(receipt.hash, "utf8"), publicKey, Buffer.from(receipt.signature, "base64url"));
+  const { keys } = (await jwks.json()) as { keys: Array<crypto.webcrypto.JsonWebKey & { kid: string; alg: string }> };
+  const checked: string[] = [];
+  const seen = new Set<string>();
+  for (const { protected: header, signature } of signatures) {
+    const fields = JSON.parse(Buffer.from(header, "base64url").toString("utf8")) as { alg: string; kid: string };
+    if (Object.keys(fields).sort().join(",") !== "alg,kid" || seen.has(fields.alg)) return [];
+    seen.add(fields.alg);
+    const jwk = keys.find((key) => key.kid === fields.kid && key.alg === fields.alg);
+    if (!jwk) return [];
+    const signed = Buffer.from(`${header}.${payload}`, "ascii");
+    const bytes = Buffer.from(signature, "base64url");
+    if (fields.alg === "PS512") {
+      const key = crypto.createPublicKey({ key: jwk, format: "jwk" });
+      const pss = { key, padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: 64 };
+      if (!crypto.verify("sha512", signed, pss, bytes)) return [];
+    } else if (fields.alg === "ML-DSA-87" && !CAN_CHECK_ML_DSA) {
+      console.warn("The receipt's second signature (ML-DSA-87) was not checked: it needs Node.js 24 or later.");
+      continue;
+    } else if (fields.alg === "ML-DSA-87") {
+      if (!crypto.verify(null, signed, crypto.createPublicKey({ key: jwk, format: "jwk" }), bytes)) return [];
+    } else {
+      return [];
+    }
+    checked.push(fields.alg);
+  }
+  // The RSA signature must be checked. The second is checked wherever Node.js can.
+  return seen.has("PS512") && seen.has("ML-DSA-87") && checked.includes("PS512") ? checked : [];
 }
 ```
 
-The receipt is CueHuman's signature over a hash of 15 values: the request, the answer and the verification. The check rebuilds the hash from the request you read, then verifies the signature with CueHuman's public key from `/.well-known/jwks.json`. If any of the values was changed, the hash no longer matches.
+The receipt is a SHA-512 hash of 30 values, covering the request, the answer and the verification, signed twice: with RSA (`PS512`) and with ML-DSA-87, a post-quantum signature. You read it with `GET /v1/requests/{id}/receipt`. The check rebuilds the hash from the request you read, compares it with the request's `receipt_hash` and the receipt's `hash`, then verifies both signatures with CueHuman's public keys from `/.well-known/jwks.json`. If any of the values was changed, the hash no longer matches.
+
+`verifyReceipt` returns the signatures it checked, and an empty list when the receipt is not valid. Node.js 24 or later checks both. An earlier Node.js cannot check ML-DSA-87: the receipt then passes on the hash and the RSA signature, and a warning says the second signature was not checked. `receiptInput`, in the same file, lists the 30 values.
 
 The webhook endpoint itself is the one from [pause and resume](../pause-and-resume/): it checks the `X-CueHuman-Signature` header, then resumes the run. It is part of your own app.
 
@@ -121,7 +148,7 @@ The webhook endpoint itself is the one from [pause and resume](../pause-and-resu
 
 ### Set up
 
-You need Node.js 20 or later.
+You need Node.js 20 or later. Node.js 24 or later also checks the receipt's second signature.
 
 ```bash
 npm install

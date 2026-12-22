@@ -54,13 +54,16 @@ def check_proof(state: State) -> State:
         return {"refused": "the recorded answer is not an approval"}
     if verification.get("status") != "verified":
         return {"refused": "the approver did not verify their address"}
-    if not cuehuman.verify_receipt(request):
+    receipt = cuehuman.get_receipt(state["request_id"])
+    signatures_checked = cuehuman.verify_receipt(request, receipt)
+    if not signatures_checked:
         return {"refused": "the receipt does not match the answer"}
     # Keep the evidence: who verified, when, and the signed receipt. Store the request too if you need it later.
     proof = {
         "verified_address": verification["verified_contact"]["value"],
         "verified_at": verification["verified_at"],
-        "receipt": request["receipt"],
+        "receipt": receipt,
+        "signatures_checked": signatures_checked,
     }
     return {"proof": proof}
 
