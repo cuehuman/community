@@ -10,7 +10,7 @@ It builds on [pause and resume](../pause-and-resume/), and uses the same webhook
 2. The approver opens the link. Before they see the request, CueHuman sends a six-digit code to their address and they enter it.
 3. They approve or reject, and CueHuman calls your webhook with `request.human_submitted`.
 4. The endpoint resumes the run. Before acting on an approval, the graph reads the request again and checks three things: the recorded answer is an approval, the approver verified, and the receipt matches the answer.
-5. Only then does the action run. The verified address, the time and the receipt are kept with the run.
+5. Only then does the action run. The verified address, the time, the receipt and the signatures that were checked are kept with the run.
 
 ## Add it to your graph
 
@@ -57,13 +57,16 @@ def check_proof(state: State) -> State:
         return {"refused": "the recorded answer is not an approval"}
     if verification.get("status") != "verified":
         return {"refused": "the approver did not verify their address"}
-    if not cuehuman.verify_receipt(request):
+    receipt = cuehuman.get_receipt(state["request_id"])
+    signatures_checked = cuehuman.verify_receipt(request, receipt)
+    if not signatures_checked:
         return {"refused": "the receipt does not match the answer"}
     # Keep the evidence: who verified, when, and the signed receipt. Store the request too if you need it later.
     proof = {
         "verified_address": verification["verified_contact"]["value"],
         "verified_at": verification["verified_at"],
-        "receipt": request["receipt"],
+        "receipt": receipt,
+        "signatures_checked": signatures_checked,
     }
     return {"proof": proof}
 ```
@@ -77,37 +80,58 @@ def check_proof(state: State) -> State:
 From `cuehuman.py`:
 
 ```python
-def verify_receipt(request: dict) -> bool:
-    """Checks CueHuman's signed receipt: that the answer you hold is the answer CueHuman recorded."""
-    receipt, verification = request.get("receipt"), request.get("verification") or {}
-    if not receipt:
-        return False  # Not answered yet, or its content was deleted.
+def verify_receipt(request: dict, receipt: dict) -> list[str]:
+    """Checks CueHuman's signed receipt: that the request and answer you hold are the ones CueHuman recorded.
 
-    # The receipt covers these 15 values, exactly as the request returns them.
-    signed = {key: request[key] for key in RECEIPT_KEYS}
-    signed["verification_method"] = verification.get("method")
-    signed["verified_contact"] = verification.get("verified_contact")
-    signed["verified_at"] = verification.get("verified_at")
-    signed["verification_facts"] = verification.get("facts")
-    # Canonical JSON (RFC 8785): sorted keys and no spaces. This is enough for a decision
-    # request, whose values are text. A form's numbers need a full RFC 8785 library.
-    canonical = json.dumps(signed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    if hashlib.sha256(canonical.encode()).hexdigest() != receipt["hash"]:
-        return False
+    Returns the signatures that were checked, and an empty list when the receipt is not valid.
+    """
+    if not request.get("receipt_hash") or receipt.get("version") != 1:
+        return []  # Not answered yet, or a receipt version this code does not know.
 
-    # The signature is Ed25519 over the hash, made with the key the receipt names.
+    # The hash covers these 30 values, exactly as the request returns them, as RFC 8785 canonical JSON.
+    digest = hashlib.sha512(rfc8785.dumps(_receipt_input(request))).hexdigest()
+    if digest != request["receipt_hash"] or digest != receipt["hash"]:
+        return []
+    jws = receipt["jws"]
+    if _base64url(jws["payload"]) != digest.encode() or len(jws["signatures"]) != 2:
+        return []
+
+    # Two signatures over the hash, one RSA (PS512) and one ML-DSA-87, each made with a key the receipt names.
     keys = httpx.get(f"{API_URL}/.well-known/jwks.json", timeout=30.0).json()["keys"]
-    key = next((key for key in keys if key["kid"] == receipt["key_id"]), None)
-    if not key:
-        return False
-    try:
-        Ed25519PublicKey.from_public_bytes(_base64url(key["x"])).verify(_base64url(receipt["signature"]), receipt["hash"].encode())
-        return True
-    except InvalidSignature:
-        return False
+    checked: list[str] = []
+    seen: set[str] = set()
+    for entry in jws["signatures"]:
+        header = json.loads(_base64url(entry["protected"]))
+        algorithm = header.get("alg")
+        if sorted(header) != ["alg", "kid"] or algorithm in seen:
+            return []
+        seen.add(algorithm)
+        key = next((key for key in keys if key["kid"] == header["kid"] and key.get("alg") == algorithm), None)
+        if not key:
+            return []
+        signed, signature = f"{entry['protected']}.{jws['payload']}".encode("ascii"), _base64url(entry["signature"])
+        try:
+            if algorithm == "PS512":
+                numbers = rsa.RSAPublicNumbers(_base64url_int(key["e"]), _base64url_int(key["n"]))
+                pss = padding.PSS(mgf=padding.MGF1(hashes.SHA512()), salt_length=64)
+                numbers.public_key().verify(signature, signed, pss, hashes.SHA512())
+            elif algorithm == "ML-DSA-87" and MLDSA87PublicKey is None:
+                log.warning("The receipt's second signature (ML-DSA-87) was not checked: upgrade `cryptography` to check it.")
+                continue
+            elif algorithm == "ML-DSA-87":
+                MLDSA87PublicKey.from_public_bytes(_base64url(key["pub"])).verify(signature, signed)
+            else:
+                return []
+        except InvalidSignature:
+            return []
+        checked.append(algorithm)
+    # The RSA signature must be checked. The second is checked wherever `cryptography` can.
+    return checked if seen == {"PS512", "ML-DSA-87"} and "PS512" in checked else []
 ```
 
-The receipt is CueHuman's signature over a hash of 15 values: the request, the answer and the verification. The check rebuilds the hash from the request you read, then verifies the signature with CueHuman's public key from `/.well-known/jwks.json`. If any of the values was changed, the hash no longer matches.
+The receipt is a SHA-512 hash of 30 values, covering the request, the answer and the verification, signed twice: with RSA (`PS512`) and with ML-DSA-87, a post-quantum signature. You read it with `GET /v1/requests/{id}/receipt`. The check rebuilds the hash from the request you read, compares it with the request's `receipt_hash` and the receipt's `hash`, then verifies both signatures with CueHuman's public keys from `/.well-known/jwks.json`. If any of the values was changed, the hash no longer matches.
+
+`verify_receipt` returns the signatures it checked, and an empty list when the receipt is not valid. The pinned `cryptography` checks both. An older one cannot check ML-DSA-87: the receipt then passes on the hash and the RSA signature, and a warning says the second signature was not checked. `_receipt_input`, in the same file, lists the 30 values.
 
 The webhook endpoint itself is the one from [pause and resume](../pause-and-resume/): it checks the `X-CueHuman-Signature` header, then resumes the run. It is part of your own app.
 

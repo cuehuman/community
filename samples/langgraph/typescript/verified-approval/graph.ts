@@ -10,7 +10,7 @@ import { END, START, StateGraph, StateSchema, interrupt } from "@langchain/langg
 import { SqliteSaver } from "@langchain/langgraph-checkpoint-sqlite";
 import * as z from "zod";
 
-import { createRequest, getRequest, verifyReceipt } from "./cuehuman";
+import { createRequest, getReceipt, getRequest, verifyReceipt } from "./cuehuman";
 
 const APPROVE = "Approve";
 const REJECT = "Reject";
@@ -26,7 +26,13 @@ const State = new StateSchema({
     .object({
       verifiedAddress: z.string(),
       verifiedAt: z.string(),
-      receipt: z.object({ hash: z.string(), signature: z.string(), key_id: z.string() }),
+      receipt: z.object({
+        request_id: z.string(),
+        version: z.number(),
+        hash: z.string(),
+        jws: z.object({ payload: z.string(), signatures: z.array(z.object({ protected: z.string(), signature: z.string() })) }),
+      }),
+      signaturesChecked: z.array(z.string()),
     })
     .optional(),
   refused: z.string().optional(), // Why the approval could not be relied on.
@@ -58,12 +64,15 @@ async function checkProof(state: State) {
   const verification = request.verification;
   if (request.result?.choice !== APPROVE) return { refused: "the recorded answer is not an approval" };
   if (verification?.status !== "verified") return { refused: "the approver did not verify their address" };
-  if (!(await verifyReceipt(request))) return { refused: "the receipt does not match the answer" };
+  const receipt = await getReceipt(state.requestId!);
+  const signaturesChecked = await verifyReceipt(request, receipt);
+  if (signaturesChecked.length === 0) return { refused: "the receipt does not match the answer" };
   // Keep the evidence: who verified, when, and the signed receipt. Store the request too if you need it later.
   const proof = {
     verifiedAddress: verification.verified_contact!.value,
     verifiedAt: verification.verified_at!,
-    receipt: request.receipt!,
+    receipt,
+    signaturesChecked,
   };
   return { proof };
 }
